@@ -1,6 +1,7 @@
 import Link from 'next/link';
 import type { Content } from '@/lib/content';
 import { DownloadButton } from './actions';
+import { materialDownloadsEnabled } from '@/lib/features';
 import { PageHead,Photo,RichText,contentHref } from './cards';
 import { VideoPlayer } from './video-player';
 import { eventTimeZone } from '@/lib/event-time';
@@ -43,8 +44,8 @@ export function ContentPresentation({node,media,apiBase='/api/media',locale='ru'
       <h2>{t('Видео','Video')}</h2>{file.state==='ready'?<VideoPlayer mediaId={file.id} apiBase={apiBase}/>:
         <p>{file.state==='failed'?t('Видео недоступно.','This video is unavailable.'):t('Видео обрабатывается. Попробуйте позже.','The video is processing. Try again later.')}</p>}
     </section>)}
-    {media.filter(file=>file.kind==='document'&&file.state==='ready').map(file=>
-      <p key={file.id}><DownloadButton mediaId={file.id} apiBase={apiBase}/></p>)}
+    {materialDownloadsEnabled ? media.filter(file=>file.kind==='document'&&file.state==='ready').map(file=>
+      <p key={file.id}><DownloadButton mediaId={file.id} apiBase={apiBase}/></p>) : null}
   </>;
 }
 

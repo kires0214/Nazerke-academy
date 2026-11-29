@@ -9,6 +9,7 @@ import { deleteContent, filterContent, getContent, listContent, saveContent, set
 import { studioAccounts, updateAccount } from './accounts';
 import { auditPage, canManageMedia, pageViewInput, readAuditFilter, recordPageView } from './activity';
 import { deleteMedia,mediaFileName,mediaFileNameHeader } from './media';
+import { materialDownloadsEnabled } from './features';
 import { deliverClaimed, dispatchOutbox, processTelegramUpdate, supportHistory, supportMessage } from './support';
 import { verifyMuxWebhook } from './mux';
 import { authorizedMuxPlayback, receiveMuxEvent, refreshVideo, startVideo } from './mux-video';
@@ -218,12 +219,16 @@ async function serveMedia(db:Db,req:NextRequest,user:Principal,id:string,action:
     return authorizedMuxPlayback(db,media,session);
   }
   if(action==='download') {
+    // Policy-disabled endpoint: preserve the implementation but never mint download links.
+    check(materialDownloadsEnabled,403,'MATERIAL_DOWNLOAD_DISABLED');
     check(media.kind==='document',400,'DOCUMENT_REQUIRED');
     const expires=Math.floor(Date.now()/1000)+120;
     const signature=downloadSignature(id,session,expires);
     return {url:`${base}/${id}/file?expires=${expires}&signature=${signature}`};
   }
   if(action==='file') {
+    // Reject direct PDF requests too, including previously issued signed links.
+    check(media.kind!=='document'||materialDownloadsEnabled,403,'MATERIAL_DOWNLOAD_DISABLED');
     check(media.kind!=='video',400,'FILE_REQUIRED');
     const download=media.kind==='document';
     const query=req.nextUrl.searchParams;
