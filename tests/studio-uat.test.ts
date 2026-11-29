@@ -481,14 +481,14 @@ test('UAT learner access matrix keeps each program isolated across content, acti
         assert.equal((await call('favorites','POST',user.tokens,{contentId:item.recipe,enabled:true})).status,canRead?200:404);
         assert.equal((await call('events/'+item.event+'/register','POST',user.tokens,{})).status,canRead?200:404);
         const download=await call('media/'+item.file+'/download','GET',user.tokens);
-        assert.equal(download.status,canRead?200:403);
+        // The owner's no-download policy also applies to fully entitled students.
+        assert.equal(download.status,403);
         if(canRead){
-          const signedApi=(await download.json()).url.replace(/^\/api\//,'');
-          const content=await call(signedApi,'GET',user.tokens);
-          assert.equal(content.status,200);
-          assert.equal(await content.text(),item.secret);
+          assert.equal((await download.json()).error,'MATERIAL_DOWNLOAD_DISABLED');
+          const raw=await call('media/'+item.file+'/file','GET',user.tokens);
+          assert.equal(raw.status,403,'PDF bytes must not be served directly');
           const other=await f.account('student','approved',['academy',item.track]);
-          assert.equal((await call(signedApi,'GET',other.tokens)).status,403,'download URL bound to the original session');
+          assert.equal((await call('media/'+item.file+'/file','GET',other.tokens)).status,403);
         }
         const muxBefore=callsToMux;
         const playback=await call('media/'+item.video+'/playback','GET',user.tokens);
@@ -505,14 +505,15 @@ test('UAT learner access matrix keeps each program isolated across content, acti
     });
     await t.test('changing tracks withdraws sessions and previous private links',async()=>{
       const first=catalog[0],second=catalog[1],user=await f.account();
-      const signed=(await (await call('media/'+first.file+'/download','GET',user.tokens)).json()).url.replace(/^\/api\//,'');
+      const before=await call('media/'+first.file+'/download','GET',user.tokens);
+      assert.equal(before.status,403,'PDF download blocked even before entitlement change');
       assert.equal((await call('favorites','POST',user.tokens,{contentId:first.recipe,enabled:true})).status,200);
       assert.equal((await call('progress','POST',user.tokens,{lessonId:first.lesson,position:12,completed:true})).status,200);
       assert.equal((await call('studio/accounts/'+user.id,'POST',tech.tokens,{action:'tracks',tracks:['braun']})).status,200);
-      assert.equal((await call(signed,'GET',user.tokens)).status,401);
+      assert.equal((await call('media/'+first.file+'/file','GET',user.tokens)).status,401);
       const current=await f.run(db=>createLogin(db,user.telegramId,user.tokens.device));
       const tokens={session:current.sessionToken,device:current.deviceToken};
-      assert.equal((await call(signed,'GET',tokens)).status,403);
+      assert.equal((await call('media/'+first.file+'/file','GET',tokens)).status,403);
       assert.equal((await call('media/'+first.video+'/playback','GET',tokens)).status,403);
       const profile=await (await call('profile','GET',tokens)).json();
       assert.deepEqual(profile.favorites,[]);
