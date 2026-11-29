@@ -6,6 +6,7 @@ import { contentLang,copy,type SiteLocale } from '@/lib/locale';
 import type { BuiltinArticleKey } from '@/lib/catalog';
 import { publicFavorites } from '@/lib/pages';
 import { FavoriteButton } from './actions';
+import { publicPostAttachments } from '@/lib/public-media';
 export const articles=[
   {slug:'kenwood',title:'Первое знакомство с Kenwood',image:'mixer.webp',imageStyle:'product-dark',description:'На что обратить внимание перед первым использованием.',body:'Перед первым использованием изучите инструкцию именно вашей модели. Проверьте комплектацию, установите машину на устойчивую поверхность и познакомьтесь с органами управления. Сборку насадок выполняйте при отключённом питании.'},
   {slug:'dough',title:'Пять привычек для идеального теста',image:'dough.webp',description:'Температура, влажность, точность и время замеса.',body:'Взвешивайте ингредиенты. Следите за температурой продуктов. Добавляйте жидкость постепенно. Учитывайте время замеса. Давайте тесту отдохнуть. Режим работы и допустимую загрузку сверяйте с инструкцией вашей машины.'},
@@ -54,4 +55,12 @@ export function ArticleCards({items,locale,favorites}:{items:PublicArticle[];loc
 export async function PublicArticles({locale='ru'}:{locale?:SiteLocale}={}) {
   const [items,favorites]=await Promise.all([publicArticles(locale),publicFavorites()]);
   return <ArticleCards items={items} locale={locale} favorites={favorites}/>;
+}
+export async function PublicPostAttachments({contentId,locale}:{contentId:string;locale:SiteLocale}){
+  const files=await withDb(db=>publicPostAttachments(db,contentId)),t=copy(locale);
+  return <>{files.map(file=>{
+    const href='/api/public-media/'+contentId+'/'+file.id;
+    return file.kind==='image'?<div className="article-photo" key={file.id}><img src={href} alt={file.file_name??t('Фото публикации','Publication image')} loading="lazy"/></div>:
+      <p key={file.id}><a className="btn btn-outline" href={href} download={file.file_name??'JUICY.pdf'}>{file.file_name??t('Скачать PDF','Download PDF')}</a></p>;
+  })}</>;
 }

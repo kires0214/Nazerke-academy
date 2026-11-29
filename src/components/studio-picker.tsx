@@ -4,7 +4,7 @@ import { useId,useState } from 'react';
 
 export type StudioOption = {value:string;label:string;detail?:string;image?:string;keywords?:string;disabled?:boolean};
 
-export function StudioPicker({label,options,value,onChange,limit=1,clearable=false,emptyLabel,required=false}:{
+export function StudioPicker({label,options,value,onChange,limit=1,clearable=false,emptyLabel,required=false,remote}:{
   label:string;
   options:StudioOption[];
   value:string[];
@@ -13,23 +13,24 @@ export function StudioPicker({label,options,value,onChange,limit=1,clearable=fal
   clearable?:boolean;
   emptyLabel:string;
   required?:boolean;
+  remote?:{options:StudioOption[];search:(query:string)=>void;more?:()=>void;busy:boolean;error:string};
 }) {
   const id=useId();
   const [query,setQuery]=useState('');
   const term=query.trim().toLocaleLowerCase('ru');
-  const available=options.filter(option=>!term||[option.label,option.detail,option.keywords].some(text=>text?.toLocaleLowerCase('ru').includes(term)));
+  const available=remote?.options??options.filter(option=>!term||[option.label,option.detail,option.keywords].some(text=>text?.toLocaleLowerCase('ru').includes(term)));
   const byValue=new Map(options.map(option=>[option.value,option]));
   const multiple=limit>1;
   const display=value.map(id=>({id,...byValue.get(id),title:byValue.get(id)?.label??id.slice(0,8)}));
   const summary=multiple&&value.length ? `${emptyLabel} · выбрано ${value.length}` : display[0]?.title??emptyLabel;
   return <div className="studio-picker">
     <span className="studio-field-label" id={id}>{label}{required?' *':''}</span>
-    <details>
+    <details onToggle={event=>{if(event.currentTarget.open)remote?.search(query);}}>
       <summary aria-labelledby={`${id} ${id}-choice`}><span id={`${id}-choice`}>{summary}</span></summary>
       <div className="studio-picker-menu">
         <label className="studio-picker-search"><span className="sr-only">Поиск · {label}</span>
           <input type="search" value={query} placeholder="Поиск" maxLength={120}
-            onChange={event=>setQuery(event.target.value)}
+            onChange={event=>{setQuery(event.target.value);remote?.search(event.target.value);}}
             onKeyDown={event=>{if(event.key==='Enter')event.preventDefault();}}/>
         </label>
         {available.length ? <ul className="studio-picker-options" aria-labelledby={id}>
@@ -53,7 +54,9 @@ export function StudioPicker({label,options,value,onChange,limit=1,clearable=fal
               </button>
             </li>;
           })}
-        </ul>:<p className="studio-picker-empty" role="status">{query?'Ничего не найдено.':'В списке пока ничего нет.'}</p>}
+        </ul>:<p className="studio-picker-empty" role="status">{remote?.busy?'Поиск…':query?'Ничего не найдено.':'В списке пока ничего нет.'}</p>}
+        {remote?.error?<p role="alert">{remote.error}</p>:null}
+        {remote?.more?<button className="btn btn-outline btn-small" type="button" disabled={remote.busy} onClick={remote.more}>Ещё файлы</button>:null}
         {multiple&&value.length>=limit?<p className="studio-picker-empty">Достигнут предел выбора ({limit}).</p>:null}
       </div>
     </details>

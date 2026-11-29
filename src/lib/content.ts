@@ -3,6 +3,7 @@ import type { Db } from './db';
 import { check } from './errors';
 import { audit, canLearn, hasGrant, requireGrant, type Principal, type Grant } from './security';
 import { changesToPublishedContent,queueContentNotice } from './content-notices';
+import { fillOpenSeats } from './events';
 
 import { kinds,assetNames,equipmentBrands,catalogGroups,contentTracks,learningTracks } from './catalog';
 import { contentLanguages } from './locale';
@@ -130,6 +131,11 @@ export async function saveContent(db: Db, actor: Principal, raw: unknown, id?: s
     const legacyWithoutAddress=existing?.status==='published'&&!existing.data.venueAddress;
     check(input.data.venueAddress||legacyWithoutAddress,400,'EVENT_ADDRESS_REQUIRED');
   }
+  if(existing?.kind==='event'){
+    const {rows:[seats]}=await db.query<{confirmed:number}>(
+      "SELECT count(*)::int AS confirmed FROM event_registrations WHERE event_id=$1 AND status='registered'",[existing.id]);
+    check(seats.confirmed<=(input.data.capacity??0),409,'EVENT_CAPACITY_BELOW_REGISTRATIONS');
+  }
   if(input.kind === 'recipe' && input.status === 'published') check(input.data.ingredients.length && input.data.steps.length && input.data.duration && input.data.portions,400,'RECIPE_DETAILS_REQUIRED');
   if(input.audience === 'public') check(['post','event','section'].includes(input.kind),400,'PRIVATE_CONTENT_KIND');
   const linked = input.links.length ? (await db.query<Content & Record<string,unknown>>('SELECT * FROM content WHERE id=ANY($1::uuid[]) FOR SHARE',[input.links])).rows : [];
@@ -145,6 +151,10 @@ export async function saveContent(db: Db, actor: Principal, raw: unknown, id?: s
   const { rows } = existing ? await db.query<{id:string}>(`UPDATE content SET kind=$1,slug=$2,title=$3,description=$4,language=$5,audience=$6,status=$7,parent_id=$8,sort_order=$9,cover=$10,data=$11,version=version+1,updated_at=now(),published_at=CASE WHEN $7='published' THEN coalesce(published_at,now()) ELSE published_at END WHERE id=$12 RETURNING id`,[...params,id]) :
     await db.query<{id:string}>(`INSERT INTO content(kind,slug,title,description,language,audience,status,parent_id,sort_order,cover,data,created_by,published_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,CASE WHEN $7='published' THEN now() END) RETURNING id`,[...params,actor.id]);
   const contentId = rows[0].id;
+  if(existing&&input.kind==='event'&&input.status==='published'&&input.data.startsAt&&
+    Date.parse(input.data.startsAt)>Date.now()&&(input.data.capacity??0)>(existing.data.capacity??0)){
+    await fillOpenSeats(db,actor,{id:contentId,audience:input.audience,data:input.data});
+  }
   await db.query('DELETE FROM content_links WHERE source_id=$1',[contentId]);
   for(const [order,target] of input.links.entries()) await db.query('INSERT INTO content_links(source_id,target_id,sort_order) VALUES($1,$2,$3)',[contentId,target,order]);
   await db.query('DELETE FROM content_media WHERE content_id=$1',[contentId]);
@@ -172,17 +182,28 @@ export async function deleteContent(db:Db,actor:Principal,id:string) {
   await audit(db,actor.id,'content.delete',id);
 }
 
-export async function setProgress(db: Db, user: Principal, id: string, position: number, completed: boolean) {
+export async function setProgress(db: Db, user: Principal, id: string, position: number, completed: boolean,mediaId?:string) {
   const node = await getContent(db,id,user); check(node.kind==='lesson',400,'LESSON_REQUIRED');
-  const all = await listContent(db,user);
-  const module=all.find(n=>n.id===node.parent_id);
-  const modules=all.filter(n=>n.kind==='module'&&n.parent_id===module?.parent_id);
-  const earlier = all.filter(n=>n.kind==='lesson' && (n.parent_id===node.parent_id && n.sort_order<node.sort_order ||
-    modules.some(m=>m.id===n.parent_id&&m.sort_order<(module?.sort_order??0))));
-  const done = (await db.query<{lesson_id:string}>('SELECT lesson_id FROM lesson_progress WHERE user_id=$1 AND completed_at IS NOT NULL',[user.id])).rows;
-  check(earlier.every(n=>done.some(d=>d.lesson_id===n.id)),409,'COMPLETE_EARLIER_LESSONS');
+  if(mediaId){
+    const {rows}=await db.query(`SELECT 1 FROM content_media cm JOIN media m ON m.id=cm.media_id
+      WHERE cm.content_id=$1 AND cm.media_id=$2 AND m.kind='video' AND m.state='ready'`,[id,mediaId]);
+    check(rows.length,404,'MEDIA_NOT_FOUND');
+  }
+  if(!mediaId){
+    const all = await listContent(db,user);
+    const module=all.find(n=>n.id===node.parent_id);
+    const modules=all.filter(n=>n.kind==='module'&&n.parent_id===module?.parent_id);
+    const earlier = all.filter(n=>n.kind==='lesson' && (n.parent_id===node.parent_id && n.sort_order<node.sort_order ||
+      modules.some(m=>m.id===n.parent_id&&m.sort_order<(module?.sort_order??0))));
+    const done = (await db.query<{lesson_id:string}>('SELECT lesson_id FROM lesson_progress WHERE user_id=$1 AND completed_at IS NOT NULL',[user.id])).rows;
+    check(earlier.every(n=>done.some(d=>d.lesson_id===n.id)),409,'COMPLETE_EARLIER_LESSONS');
+  }
   await db.query(`INSERT INTO lesson_progress(user_id,lesson_id,position_seconds,completed_at) VALUES($1,$2,$3,CASE WHEN $4 THEN now() END)
-    ON CONFLICT(user_id,lesson_id) DO UPDATE SET position_seconds=$3,completed_at=coalesce(lesson_progress.completed_at,CASE WHEN $4 THEN now() END),last_opened_at=now()`,[user.id,id,position,completed]);
+    ON CONFLICT(user_id,lesson_id) DO UPDATE SET
+      position_seconds=CASE WHEN $4 THEN greatest(lesson_progress.position_seconds,$3) ELSE $3 END,
+      completed_at=coalesce(lesson_progress.completed_at,CASE WHEN $4 THEN now() END),last_opened_at=now()`,[user.id,id,position,completed]);
+  if(mediaId)await db.query(`INSERT INTO lesson_video_progress(user_id,lesson_id,media_id,position_seconds) VALUES($1,$2,$3,$4)
+    ON CONFLICT(user_id,lesson_id,media_id) DO UPDATE SET position_seconds=EXCLUDED.position_seconds`,[user.id,id,mediaId,position]);
 }
 
 export function filterContent(all: Content[], params: URLSearchParams) {

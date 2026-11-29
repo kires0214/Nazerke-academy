@@ -7,7 +7,8 @@ import { handleApi } from '../src/lib/api';
 import { cookieNames } from '../src/lib/http';
 import { contentSchema,getContent,saveContent } from '../src/lib/content';
 import { eventsWithSeats } from '../src/lib/events';
-import { deliverClaimed,dispatchOutbox,processTelegramUpdate } from '../src/lib/support';
+import { deliverClaimed,dispatchOutbox,processTelegramUpdate,retryFailedNotifications,supportQueue,supportThread } from '../src/lib/support';
+import { listQuery } from '../src/lib/list-page';
 import { telegramSend } from '../src/lib/providers';
 import { downloadSignature,type Tokens } from '../src/lib/security';
 
@@ -126,9 +127,154 @@ test('event capacity transaction produces registration and waitlist, and idempot
     const repeat=await handleApi(request(path.join('/'),'POST',{},a.tokens),path,f.run);assert.equal((await repeat.json()).status,statuses[0].status);
     assert.equal((await snapshot()).remaining,0);
     const registered=[a,b][statuses.findIndex(item=>item.status==='registered')];
+    const waiting=[a,b].find(user=>user.id!==registered.id)!;
+    const newStudent=await f.account();
+    const cityPath=['studio','city-interests',randomUUID()];
+    assert.equal((await handleApi(request(cityPath.join('/'),'POST',{handled:true},newStudent.tokens),cityPath,f.run)).status,403);
+    const studioPath=['studio','events',id];
+    assert.equal((await handleApi(request(studioPath.join('/'),'POST',{participant:registered.id},waiting.tokens),studioPath,f.run)).status,403);
     const canceled=await handleApi(request(path.join('/'),'POST',{cancel:true},registered.tokens),path,f.run);
     assert.equal((await canceled.json()).status,'cancelled');
-    assert.equal((await snapshot()).remaining,1);
+    assert.equal((await snapshot()).remaining,0);
+    const booking=await handleApi(request('profile','GET',undefined,waiting.tokens),['profile'],f.run);
+    assert.deepEqual((await booking.json()).registrations,[{event_id:id,status:'registered'}]);
+    const newcomer=await handleApi(request(path.join('/'),'POST',{},newStudent.tokens),path,f.run);
+    assert.deepEqual(await newcomer.json(),{status:'waitlist'});
+    const changes={...event,data:{...event.data,venueAddress:'Synthetic venue',capacity:2}};
+    await f.run(db=>saveContent(db,tech.p,{...changes,version:1},id));
+    await assert.rejects(f.run(db=>saveContent(db,tech.p,{...changes,version:2,data:{...changes.data,capacity:1}},id)),/EVENT_CAPACITY_BELOW_REGISTRATIONS/);
+  }finally{await f.close();}
+});
+
+test('authenticated API denials consume the rate budget and stale logout clears the session only',async(t)=>{
+  const f=await fixture();try{
+    const student=await f.account();
+    const now=Date.now();
+    t.mock.method(Date,'now',()=>now);
+    const denied=['studio','accounts'];
+    const outcomes=[];
+    for(let i=0;i<123;i++)outcomes.push((await handleApi(request(denied.join('/'),'GET',undefined,student.tokens),denied,f.run)).status);
+    assert.equal(outcomes[0],403);
+    assert.ok(outcomes.includes(429),JSON.stringify([...new Set(outcomes)]));
+    const counter=(await f.engine.query<{hits:number}>('SELECT hits FROM rate_limits WHERE key=$1',['api:'+student.id])).rows[0];
+    assert.ok(counter.hits>=120);
+    await f.engine.query('UPDATE sessions SET revoked_at=now() WHERE user_id=$1',[student.id]);
+    const response=await handleApi(request('auth/logout','POST',{},student.tokens),['auth','logout'],f.run);
+    assert.equal(response.status,200);
+    assert.match(response.headers.get('set-cookie')??'',new RegExp(cookieNames().session+'=;'));
+    assert.equal(response.cookies.has(cookieNames().device),false);
+  }finally{await f.close();}
+});
+
+test('old accounts, files and unresolved threads remain discoverable beyond 200 recent rows',async()=>{
+  const f=await fixture();try{
+    const member=await f.account();
+    const tech=await f.account('techadmin');
+    const reader=await f.account('admin','approved',[],['content.read','support.read','students.read']);
+    await f.engine.query("UPDATE users SET display_name='Original synthetic account',created_at=now()-interval '1 year' WHERE id=$1",[member.id]);
+    const {rows:[old]}=await f.engine.query<{id:string}>(`INSERT INTO support_threads(user_id,updated_at)
+      VALUES($1,now()-interval '1 year') RETURNING id`,[member.id]);
+    await f.engine.query("INSERT INTO support_messages(thread_id,actor_id,sender,body,created_at) VALUES($1,$2,'student','Original synthetic message',now()-interval '1 year')",[old.id,member.id]);
+    await f.engine.query(`WITH members AS (INSERT INTO users(telegram_id,display_name,status)
+      SELECT 123000+i,'New synthetic account '||i,'approved' FROM generate_series(1,205) i RETURNING id),
+      threads AS (INSERT INTO support_threads(user_id) SELECT id FROM members RETURNING id,user_id)
+      INSERT INTO support_messages(thread_id,actor_id,sender,body) SELECT id,user_id,'human','Answered synthetic message' FROM threads`);
+    await f.engine.query(`INSERT INTO media(kind,provider,mime,bytes,state,created_by,file_name,created_at)
+      VALUES('document','postgres','application/pdf',decode('25504446','hex'),'ready',$1,'Original.pdf',now()-interval '1 year')`,[tech.id]);
+    await f.engine.query(`INSERT INTO media(kind,provider,mime,bytes,state,created_by,file_name)
+      SELECT 'document','postgres','application/pdf',decode('25504446','hex'),'ready',$1,'New file '||i FROM generate_series(1,205) i`,[tech.id]);
+    const queue=await f.run(db=>supportQueue(db,reader.p,listQuery({q:'Original synthetic message'}),'student'));
+    assert.deepEqual(queue.map(thread=>thread.id),[old.id]);
+    assert.equal((await f.run(db=>supportThread(db,reader.p,old.id,listQuery({}))))?.messages[0].sender,'student');
+    await assert.rejects(f.run(db=>supportQueue(db,member.p,listQuery({}),'')),/PERMISSION_DENIED/);
+    const accounts=await handleApi(request('studio/accounts?q=Original', 'GET',undefined,reader.tokens),['studio','accounts'],f.run);
+    assert.deepEqual((await accounts.json()).map((account:{id:string})=>account.id),[member.id]);
+    const page=await handleApi(request('studio/media/options?page=6','GET',undefined,reader.tokens),['studio','media','options'],f.run);
+    assert.ok((await page.json()).files.some((file:{name:string})=>file.name==='Original.pdf'));
+    const lookup=await handleApi(request('studio/media/options?q=Original','GET',undefined,reader.tokens),['studio','media','options'],f.run);
+    assert.deepEqual((await lookup.json()).files.map((file:{name:string})=>file.name),['Original.pdf']);
+    assert.equal((await handleApi(request('studio/media/options','GET',undefined,member.tokens),['studio','media','options'],f.run)).status,403);
+  }finally{await f.close();}
+});
+
+test('Telegram opt-out cancels claimed and failed optional notices while independent retries remain protected',async(t)=>{
+  const f=await fixture();try{
+    const member=await f.account();
+    await f.engine.query('UPDATE users SET telegram_opt_in=true WHERE id=$1',[member.id]);
+    await f.engine.query(`INSERT INTO notification_outbox(chat_id,body,optional,state) VALUES
+      ($1,'Synthetic claimed',true,'pending'),($1,'Synthetic failed',true,'failed'),($1,'Synthetic transaction',false,'pending')`,[member.telegramId]);
+    const claims=await f.run(dispatchOutbox);
+    const id=Number(member.telegramId);
+    await f.run(db=>processTelegramUpdate(db,{update_id:5,message:{chat:{type:'private',id},from:{id},text:'/stop'}}));
+    await f.run(retryFailedNotifications);
+    const sent:string[]=[];
+    await f.run(db=>deliverClaimed(db,claims,async(_chat,body)=>{sent.push(body);return '42';}));
+    assert.deepEqual(sent,['Synthetic transaction']);
+    assert.deepEqual((await f.engine.query('SELECT optional,state FROM notification_outbox')).rows,[{optional:false,state:'sent'}]);
+    const secret='0123456789abcdef0123456789abcdef';
+    const previous=process.env.CRON_SECRET;process.env.CRON_SECRET=secret;
+    t.after(()=>{if(previous===undefined)delete process.env.CRON_SECRET;else process.env.CRON_SECRET=previous;});
+    const path=['internal','outbox'];
+    const call=(authorization:string)=>handleApi(request(path.join('/'),'GET',undefined,undefined,undefined,{Authorization:authorization}),path,f.run);
+    assert.equal((await call('Bearer wrong')).status,401);
+    assert.equal((await call('Bearer '+secret)).status,200);
+  }finally{await f.close();}
+});
+
+test('public attachments require the specific published parent and private media stay protected',async()=>{
+  const f=await fixture();try{
+    const tech=await f.account('techadmin');
+    const {rows:[file,pdf]}=await f.engine.query<{id:string}>(`INSERT INTO media(kind,provider,mime,bytes,state,created_by)
+      VALUES('image','postgres','image/png',$1,'ready',$3),('document','postgres','application/pdf',$2,'ready',$3)
+      RETURNING id`,[Buffer.from('Synthetic PNG bytes'),Buffer.from('%PDF-synthetic'),tech.id]);
+    const post={kind:'post',slug:'synthetic-public-media',title:'Synthetic article',audience:'public',status:'published',
+      data:{postKind:'article'},mediaIds:[file.id,pdf.id]};
+    const id=await f.run(db=>saveContent(db,tech.p,post));
+    const get=(owner:string,media=file.id)=>{const path=['public-media',owner,media];return handleApi(request(path.join('/')),path,f.run);};
+    const response=await get(id);
+    assert.equal(response.status,200);
+    assert.equal(response.headers.get('content-disposition'),'inline');
+    assert.equal(await response.text(),'Synthetic PNG bytes');
+    assert.equal((await get(id,pdf.id)).status,404,'Blocked PDF cannot be served through a public article');
+    assert.equal((await get(randomUUID())).status,404);
+    await f.engine.query("UPDATE content SET status='hidden' WHERE id=$1",[id]);
+    assert.equal((await get(id)).status,404);
+    const privateRoute=['media',pdf.id,'file'];
+    assert.equal((await handleApi(request(privateRoute.join('/')),privateRoute,f.run)).status,401);
+  }finally{await f.close();}
+});
+
+test('corrupt PNG is rejected before storage with a clear client error',async()=>{
+  const f=await fixture();try{
+    const tech=await f.account('techadmin'),names=cookieNames();
+    const path=['studio','media','upload'];
+    const request=new NextRequest('https://dev.juicy.invalid/api/'+path.join('/'),{method:'POST',headers:{
+      'Content-Type':'image/png',Origin:'https://dev.juicy.invalid',
+      Cookie:`${names.session}=${tech.tokens.session}; ${names.device}=${tech.tokens.device}`,
+    },body:new Uint8Array([137,80,78,71,13,10,26,10,1,2,3,4,5])});
+    const response=await handleApi(request,path,f.run);
+    assert.equal(response.status,400);
+    assert.deepEqual(await response.json(),{error:'INVALID_IMAGE'});
+    assert.equal((await f.engine.query('SELECT id FROM media WHERE created_by=$1',[tech.id])).rows.length,0);
+  }finally{await f.close();}
+});
+
+test('signed lesson authorization also applies to the per-video progress and tracks different files',async()=>{
+  const f=await fixture();try{
+    const student=await f.account(),other=await f.account('student','approved',['academy','braun']),staff=await f.account('techadmin');
+    const {rows:[lesson]}=await f.engine.query<{id:string}>("SELECT id FROM content WHERE kind='lesson' ORDER BY sort_order LIMIT 1");
+    const {rows:files}=await f.engine.query<{id:string}>(`INSERT INTO media(kind,provider,state,created_by,provider_id,mux_upload_id,mux_playback_id,duration_seconds)
+      SELECT 'video','mux','ready',$1,'asset'||i,'upload'||i,'playback'||i,60 FROM generate_series(1,2) i RETURNING id`,[staff.id]);
+    for(const file of files)await f.engine.query('INSERT INTO content_media(content_id,media_id) VALUES($1,$2)',[lesson.id,file.id]);
+    const save=(who:typeof student,id:string,position:number)=>handleApi(request('progress','POST',
+      {lessonId:lesson.id,mediaId:id,position,completed:false},who.tokens),['progress'],f.run);
+    assert.equal((await save(student,files[0].id,23)).status,200);
+    assert.equal((await save(student,files[1].id,48)).status,200);
+    assert.equal((await save(other,files[0].id,50)).status,404);
+    assert.equal((await save(student,randomUUID(),50)).status,404);
+    const {rows}=await f.engine.query<{position_seconds:number}>('SELECT position_seconds FROM lesson_video_progress ORDER BY position_seconds');
+    assert.deepEqual(rows.map(row=>row.position_seconds),[23,48]);
+    assert.deepEqual((await f.engine.query('SELECT completed_at FROM lesson_progress WHERE user_id=$1',[student.id])).rows,[{completed_at:null}]);
   }finally{await f.close();}
 });
 test('Telegram delivery adapter uses POST, no formatting injection, and reports provider failures safely',async()=>{

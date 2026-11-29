@@ -3,6 +3,7 @@ import type { Db } from './db';
 import { check } from './errors';
 import { audit, grants, lockTelegramRegistration, requireGrant, type Principal } from './security';
 import { learningTracks } from './catalog';
+import { listQuery } from './list-page';
 
 export const studentTracksSchema=z.array(z.enum(learningTracks)).max(learningTracks.length).refine(items=>new Set(items).size===items.length);
 
@@ -24,7 +25,7 @@ async function removeAccountData(db:Db,userId:string,telegramId:string) {
   await db.query('DELETE FROM notification_outbox WHERE chat_id=$1',[telegramId]);
   await db.query('DELETE FROM sessions WHERE user_id=$1',[userId]);
   await db.query('DELETE FROM devices WHERE user_id=$1',[userId]);
-  for(const table of ['admin_grants','access_entitlements','favorites','builtin_article_favorites','lesson_progress','event_registrations','city_interests']){
+  for(const table of ['admin_grants','access_entitlements','favorites','builtin_article_favorites','lesson_progress','lesson_video_progress','event_registrations','city_interests']){
     await db.query(`DELETE FROM ${table} WHERE user_id=$1`,[userId]);
   }
   await db.query('DELETE FROM support_messages WHERE thread_id IN (SELECT id FROM support_threads WHERE user_id=$1)',[userId]);
@@ -108,14 +109,23 @@ export async function updateAccount(db:Db,actor:Principal,userId:string,raw:unkn
     input.action==='tracks'?{tracks:input.tracks}:{});
 }
 
-export async function studioAccounts(db:Db,actor:Principal,archive=false) {
+export async function studioAccounts(db:Db,actor:Principal,archive=false,query:Record<string,string|string[]|undefined>={}) {
   requireGrant(actor,'students.read');
+  const {q,limit,offset}=listQuery(query);
+  const status=['approved','pending','blocked'].find(value=>value===query.status)??'';
+  const role=['student','admin','techadmin'].find(value=>value===query.role)??'';
+  const track=[...learningTracks,'none'].find(value=>value===query.track)??'';
+  const session=['active','inactive'].find(value=>value===query.session)??'';
   return (await db.query<{id:string;display_name:string;status:string;role:string;active_session:boolean;last_login:Date|null;tracks:string[]}>(`
-    SELECT u.id,u.display_name,u.status,u.role,u.created_at,
+    WITH accounts AS (SELECT u.id,u.display_name,u.status,u.role,u.created_at,
     EXISTS(SELECT 1 FROM sessions s JOIN devices d ON d.id=s.device_id AND d.user_id=s.user_id
       WHERE s.user_id=u.id AND s.revoked_at IS NULL AND s.expires_at>now() AND d.revoked_at IS NULL) AS active_session,
     (SELECT max(s.created_at) FROM sessions s WHERE s.user_id=u.id) AS last_login,
     ARRAY(SELECT scope FROM access_entitlements e WHERE e.user_id=u.id AND scope=ANY($2::text[]) ORDER BY scope) AS tracks
     FROM users u WHERE ($1::boolean OR u.role='student') AND u.status<>'deleted' AND (u.status='archived')=$3
-    ORDER BY (u.status='approved') DESC,(u.status='pending') DESC,u.created_at DESC LIMIT 200`,[actor.role==='techadmin',learningTracks,archive])).rows;
+    AND strpos(lower(u.display_name||' '||u.id::text),lower($4))>0 AND ($5='' OR u.status=$5) AND ($6='' OR u.role=$6))
+    SELECT * FROM accounts WHERE ($7='' OR $7=ANY(tracks) OR ($7='none' AND cardinality(tracks)=0))
+    AND ($8='' OR active_session=($8='active'))
+    ORDER BY (status='approved') DESC,(status='pending') DESC,created_at DESC,id DESC LIMIT $9 OFFSET $10`,
+    [actor.role==='techadmin',learningTracks,archive,q,status,role,track,session,limit,offset])).rows;
 }

@@ -22,7 +22,8 @@ export async function recordPageView(db:Db, user:Principal, path:string) {
     } else check(!section||academySections.has(section),404,'ROUTE_NOT_FOUND');
   } else {
     check(isStudioRole(user.role),403,'PERMISSION_DENIED');
-    if(detail) {
+    if(section==='events'&&detail==='registrations')requireGrant(user,'events.manage');
+    else if(detail) {
       check(['edit','preview'].includes(section)&&z.uuid().safeParse(detail).success,404,'ROUTE_NOT_FOUND');
       requireGrant(user,'content.read');
       const node=(await db.query<{kind:string;status:Content['status']}>('SELECT kind,status FROM content WHERE id=$1',[detail])).rows[0];

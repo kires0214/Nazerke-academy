@@ -265,6 +265,17 @@ test('single-use and reusable Studio links expire in three days and require appr
     await run(first,'/login');
     assert.match(replies.at(-1)!,/Заявка уже отправлена/);
     assert.equal((await call('studio/invitations/'+invite.id,tech.tokens,'DELETE')).status,409);
+    await f.run(db=>decideRegistration(db,approver.p,request.id,{action:'decline'}));
+    await run(first,'/request');
+    assert.match(replies.at(-1)!,/новую ссылку/);
+    const reissued=await create(approver.tokens);
+    await run(first,reissued.start);
+    await run(first,undefined,{...contact,user_id:first});
+    await run(first,'Learner');
+    await run(first,'Synthetic');
+    const reopened=(await f.run(db=>pendingRegistrationRequests(db,tech.p))).find(item=>item.id===request.id);
+    assert.equal(reopened?.invite_id,reissued.id);
+    assert.equal(reopened?.order_number,null);
 
     const revoked=await create();
     await run(second,revoked.start);
@@ -316,7 +327,8 @@ test('single-use and reusable Studio links expire in three days and require appr
 
     const list=await f.run(db=>registrationInvites(db,tech.p));
     assert.deepEqual(Object.fromEntries(list.map(row=>[row.id,row.status])),
-      {[expired.id]:'expired',[revoked.id]:'revoked',[invite.id]:'used',[switchable.id]:'active',[multi.id]:'revoked',[expiredMulti.id]:'expired'});
+      {[expired.id]:'expired',[revoked.id]:'revoked',[invite.id]:'used',[reissued.id]:'used',
+        [switchable.id]:'active',[multi.id]:'revoked',[expiredMulti.id]:'expired'});
     assert.ok(list.every(row=>!('token_hash' in row)));
   } finally {
     await f.close();

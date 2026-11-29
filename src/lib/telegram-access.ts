@@ -100,21 +100,26 @@ export async function handleTelegramAccess(
   await db.query('DELETE FROM telegram_registration_drafts WHERE expires_at<=now()');
   const existing = (await db.query<{status:string;invite_id:string|null;order_source:string|null}>(
     'SELECT status,invite_id,order_source FROM registration_requests WHERE telegram_id=$1',[telegramId])).rows[0];
-  if (existing && (existing.status!=='requested'||existing.invite_id||existing.order_source)) {
+  const reopening=existing?.status==='declined';
+  const clearInvite=()=>db.query('DELETE FROM telegram_registration_invite_drafts WHERE telegram_id=$1',[telegramId]);
+  const reviewed=async()=>{
     await send(telegramId, existing.status === 'requested'
       ? 'Заявка уже отправлена. Мы сообщим о решении здесь.'
-      : 'Заявка рассмотрена. Вопросы о доступе можно задать команде JUICY.',
+      : 'Заявка рассмотрена. Попросите у команды JUICY новую ссылку, чтобы подать её повторно.',
     undefined, { remove_keyboard: true });
     return true;
-  }
-  const clearInvite=()=>db.query('DELETE FROM telegram_registration_invite_drafts WHERE telegram_id=$1',[telegramId]);
+  };
+  if(existing&&!reopening&&(existing.status!=='requested'||existing.invite_id||existing.order_source))return reviewed();
   if(text==='/cancel'){
     await db.query('DELETE FROM telegram_registration_drafts WHERE telegram_id=$1',[telegramId]);
     await clearInvite();
     await send(telegramId,'Заполнение отменено. Откройте свою ссылку-приглашение или отправьте /request для заявки с заказом.',undefined,{remove_keyboard:true});
     return true;
   }
-  if(join)await clearInvite();
+  if(join){
+    await clearInvite();
+    if(reopening)return reviewed();
+  }
   const invalidInvite=()=>send(telegramId,'Ссылка недействительна, использована или срок её действия истёк. Попросите новую ссылку у команды JUICY или отправьте /request для заявки с заказом.',undefined,{remove_keyboard:true});
   if(openingInvite){
     const match=text?.match(inviteStart);
@@ -131,6 +136,7 @@ export async function handleTelegramAccess(
     await invalidInvite();
     return true;
   }
+  if(reopening&&!inviteDraft)return reviewed();
 
   const askPhone=async(typed=false)=>{
     const origin=baseUrl();
@@ -169,9 +175,12 @@ export async function handleTelegramAccess(
     await db.query(`INSERT INTO registration_requests(telegram_id,display_name,phone,order_source,order_number,invite_id,first_name,last_name)
       VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (telegram_id) DO UPDATE SET display_name=EXCLUDED.display_name,
       first_name=EXCLUDED.first_name,last_name=EXCLUDED.last_name,
-      phone=EXCLUDED.phone,order_source=EXCLUDED.order_source,order_number=EXCLUDED.order_number,invite_id=EXCLUDED.invite_id
-      WHERE registration_requests.status='requested' AND registration_requests.invite_id IS NULL AND registration_requests.order_source IS NULL`,
+      phone=EXCLUDED.phone,order_source=EXCLUDED.order_source,order_number=EXCLUDED.order_number,invite_id=EXCLUDED.invite_id,
+      status='requested',reviewed_at=NULL,created_at=now()
+      WHERE (registration_requests.status='requested' AND registration_requests.invite_id IS NULL AND registration_requests.order_source IS NULL)
+      OR (registration_requests.status='declined' AND EXCLUDED.invite_id IS NOT NULL)`,
       [telegramId,firstName+' '+lastName,number,source,order,inviteDraft?.invite_id??null,firstName,lastName]);
+    if(reopening)await audit(db,null,'registration.reopen',inviteDraft!.invite_id);
     await db.query('DELETE FROM telegram_registration_drafts WHERE telegram_id=$1',[telegramId]);
     if(inviteDraft)await clearInvite();
     await send(telegramId, 'Заявка отправлена. Если команда одобрит доступ, приглашение придёт в этот чат.',undefined,{remove_keyboard:true});

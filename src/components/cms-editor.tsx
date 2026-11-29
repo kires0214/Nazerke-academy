@@ -17,12 +17,12 @@ import { audienceLabels,kindLabels,mediaDetail,mediaKindLabels,publicationLabels
 export type EditorChoice = Pick<Content,'id'|'title'|'slug'|'kind'|'status'|'parent_id'|'audience'>&{
   data:Pick<Content['data'],'catalogSection'|'catalogGroup'|'equipmentBrand'|'tracks'>;
 };
-const coverLabels = [
-  'Kenwood', 'Кухонный комбайн', 'Кубикорезка', 'Тестораскатка', 'Лапшерезка', 'Мясорубка',
-  'Шнековая соковыжималка', 'Блендер', 'Крюк', 'Венчик', 'Паста', 'Бисквит', 'Хлеб', 'Манты',
-  'Смузи', 'Салат', 'Суп', 'Пицца', 'Тесто', 'Уход и очистка', 'Тирамису',
-];
-const coverOptions=assetNames.map((name,index)=>({value:name+'.webp',label:coverLabels[index],image:'/assets/'+name+'.webp',keywords:name}));
+const coverLabels:Record<string,string>={
+  mixer:'Kenwood',processor:'Кухонный комбайн',dicer:'Кубикорезка',roller:'Тестораскатка',cutter:'Лапшерезка',mincer:'Мясорубка',
+  juicer:'Шнековая соковыжималка',blender:'Блендер',whisk:'Венчик',hook:'Крюк',pasta:'Паста',biscuit:'Бисквит',bread:'Хлеб',manti:'Манты',
+  smoothie:'Смузи',salad:'Салат',soup:'Суп',pizza:'Пицца',dough:'Тесто',cleaning:'Уход и очистка',tiramisu:'Тирамису',
+};
+const coverOptions=assetNames.map(name=>({value:name+'.webp',label:coverLabels[name],image:'/assets/'+name+'.webp',keywords:name}));
 const publicKinds=new Set<StudioKind>(['post','event','section']);
 const recipeLinks=new Set<StudioKind>(['attachment','collection','lesson','course']);
 
@@ -88,6 +88,14 @@ export function CmsEditor({node,nodes,media,allowedKinds,initialKind,initialPost
   const [linked,setLinked]=useState(links);
   const [attached,setAttached]=useState(mediaIds);
   const [uploaded,setUploaded]=useState<StudioMedia[]>([]);
+  const [mediaQuery,setMediaQuery]=useState<string>();
+  const [mediaPage,setMediaPage]=useState(1);
+  const [mediaRetry,setMediaRetry]=useState(0);
+  const [foundMedia,setFoundMedia]=useState<StudioMedia[]>([]);
+  const [recentlySelected,setRecentlySelected]=useState<StudioMedia[]>([]);
+  const [moreMedia,setMoreMedia]=useState(false);
+  const [findingMedia,setFindingMedia]=useState(false);
+  const [mediaError,setMediaError]=useState('');
   const [notice,setNotice]=useState('');
   const [saving,setSaving]=useState(false);
   const [uploading,setUploading]=useState(false);
@@ -102,6 +110,26 @@ export function CmsEditor({node,nodes,media,allowedKinds,initialKind,initialPost
   const root=nodes.find(item=>item.id===parent?.parent_id)??parent;
   const audience:StudioAudience=publicSelected?'public':node?.audience==='ambassador'?'ambassador':'academy';
   const effectiveAudience=(parent?.audience as StudioAudience|undefined)??audience;
+  useEffect(()=>{
+    if(mediaQuery===undefined)return;
+    const controller=new AbortController();
+    const timer=setTimeout(async()=>{
+      try {
+        const query=new URLSearchParams({q:mediaQuery,page:String(mediaPage),public:String(effectiveAudience==='public')});
+        const response=await fetch('/api/studio/media/options?'+query,{cache:'no-store',signal:controller.signal});
+        if(!response.ok)throw new Error('Не удалось найти файлы.');
+        const result: {files:StudioMedia[];more:boolean}=await response.json();
+        if(controller.signal.aborted)return;
+        setFoundMedia(previous=>mediaPage===1?result.files:[...new Map([...previous,...result.files].map(file=>[file.id,file])).values()]);
+        setMoreMedia(result.more);setMediaError('');
+      }catch{
+        if(!controller.signal.aborted)setMediaError('Не удалось загрузить список файлов. Откройте список ещё раз.');
+      }finally{
+        if(!controller.signal.aborted)setFindingMedia(false);
+      }
+    },250);
+    return ()=>{clearTimeout(timer);controller.abort();};
+  },[mediaQuery,mediaPage,effectiveAudience,mediaRetry]);
   const selectTracks=!needsParent&&effectiveAudience!=='public';
   const activeGroup=group??groupFor(kind,{});
   const typeValue=kind==='post'?'post:'+publication:kind;
@@ -114,11 +142,11 @@ export function CmsEditor({node,nodes,media,allowedKinds,initialKind,initialPost
   const linkOptions=linkKind?nodes.filter(item=>item.kind===linkKind).map(item=>({
     value:item.id,label:item.title,detail:statusLabels[item.status],keywords:item.slug,
   })):[];
-  const received=new Map(media.map(item=>[item.id,item]));
+  const received=new Map([...recentlySelected,...media,...foundMedia].map(item=>[item.id,item]));
   const mediaList=[...uploaded.map(item=>({...item,...received.get(item.id),name:item.name})),
-    ...media.filter(item=>!uploaded.some(file=>file.id===item.id))];
-  const mediaOptions=mediaList.filter(item=>effectiveAudience!=='public'||item.kind!=='video'||attached.includes(item.id)).map(item=>({
-    value:item.id,label:item.name??mediaKindLabels[item.kind]??'Файл',detail:mediaDetail(item),keywords:mediaKindLabels[item.kind],
+    ...[...received.values()].filter(item=>!uploaded.some(file=>file.id===item.id))];
+  const mediaOptions=(files:StudioMedia[])=>files.filter(item=>effectiveAudience!=='public'||item.kind!=='video'||attached.includes(item.id)).map(item=>({
+    value:item.id,label:item.name??mediaKindLabels[item.kind]??'Файл',detail:mediaDetail(item),keywords:item.id,
   }));
   const hasVideo=mediaList.some(item=>item.kind==='video'&&attached.includes(item.id));
   const hasProcessing=mediaList.some(item=>item.state!=='ready'&&attached.includes(item.id));
@@ -232,7 +260,21 @@ export function CmsEditor({node,nodes,media,allowedKinds,initialKind,initialPost
       <h2>Обложка и медиа</h2>
       <StudioPicker label="Обложка из библиотеки" emptyLabel="Выбрать обложку" options={coverOptions}
         value={cover?[cover]:[]} onChange={value=>setCover(value[0]??'')} clearable/>
-      <StudioPicker label="Прикреплённые файлы" emptyLabel="Выбрать существующие файлы" options={mediaOptions} value={attached} onChange={setAttached} limit={20}/>
+      <StudioPicker label="Прикреплённые файлы" emptyLabel="Выбрать существующие файлы" options={mediaOptions(mediaList)} value={attached}
+        onChange={ids=>{setAttached(ids);setRecentlySelected(mediaList.filter(file=>ids.includes(file.id)));}} limit={20}
+        remote={{
+          options:mediaOptions(mediaQuery===undefined?media:mediaQuery?foundMedia:
+            [...new Map([...foundMedia,...uploaded].map(file=>[file.id,file])).values()]),
+          search:query=>{
+            const term=query.trim();
+            if(term===mediaQuery&&!mediaError)return;
+            if(term===mediaQuery)setMediaRetry(count=>count+1);
+            setMediaError('');
+            setMediaPage(1);setMediaQuery(term);setFoundMedia([]);setMoreMedia(false);setFindingMedia(true);
+          },
+          more:moreMedia?()=>{setFindingMedia(true);setMediaPage(page=>page+1);}:undefined,
+          busy:findingMedia,error:mediaError,
+        }}/>
       {effectiveAudience==='public'&&hasVideo?<p className="studio-hint" role="status">Чтобы открыть материал всем, уберите из него видео.</p>:null}
       {hasProcessing?<div>
         <p className="studio-hint" role="status">Для публикации все выбранные файлы должны быть готовы. Пока можно сохранить черновик.</p>

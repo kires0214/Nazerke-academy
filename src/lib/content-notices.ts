@@ -62,8 +62,8 @@ export async function queueContentNotice(db:Db,contentId:string,input:ContentInp
   const title=input.title.replace(/\s+/g,' ').trim();
   const body=[changes?'Обновление в JUICY':'Новое в JUICY',`Раздел: ${section}`,`${label}: ${title}`];
   if(changes)body.push('Изменилось: '+changes.join(', ')+'.');
-  await db.query(`INSERT INTO notification_outbox(chat_id,body)
-  SELECT u.telegram_id,$1 FROM users u WHERE u.status='approved' AND u.telegram_opt_in
+  await db.query(`INSERT INTO notification_outbox(chat_id,body,optional)
+  SELECT u.telegram_id,$1,true FROM users u WHERE u.status='approved' AND u.telegram_opt_in
     AND (u.role='techadmin' OR $2 OR (
       EXISTS (SELECT 1 FROM access_entitlements e WHERE e.user_id=u.id AND e.scope='academy')
       AND EXISTS (SELECT 1 FROM access_entitlements e WHERE e.user_id=u.id AND e.scope=ANY($3::text[]))

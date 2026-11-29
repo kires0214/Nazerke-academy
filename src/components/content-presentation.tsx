@@ -6,8 +6,15 @@ import { PageHead,Photo,RichText,contentHref } from './cards';
 import { VideoPlayer } from './video-player';
 import { eventTimeZone } from '@/lib/event-time';
 import { contentLang,copy,type SiteLocale } from '@/lib/locale';
+import type { RegistrationStatus } from '@/lib/events';
 
 export type PresentationMedia={id:string;kind:string;state:string};
+export function registrationLabel(status:RegistrationStatus,locale:SiteLocale){
+  const t=copy(locale);
+  if(status==='registered')return t('Место подтверждено','Seat confirmed');
+  if(status==='waitlist')return t('В листе ожидания','On the waitlist');
+  return t('Запись отменена','Booking cancelled');
+}
 const richSections={
   assembly:['Сборка','Assembly'],usage:['Применение','Use'],care:['Уход','Care'],mistakes:['Частые ошибки','Common mistakes'],settings:['Параметры Kenwood','Kenwood settings'],
 } as const;
@@ -15,8 +22,8 @@ const listSections={
   ingredients:['Ингредиенты','Ingredients'],steps:['Приготовление','Method'],shoppingList:['Общий список покупок','Shopping list'],prepPlan:['План подготовки','Preparation plan'],
 } as const;
 
-export function ContentPresentation({node,media,apiBase='/api/media',locale='ru'}:{
-  node:Content;media:PresentationMedia[];apiBase?:string;locale?:SiteLocale;
+export function ContentPresentation({node,media,apiBase='/api/media',locale='ru',lessonVideoPositions}:{
+  node:Content;media:PresentationMedia[];apiBase?:string;locale?:SiteLocale;lessonVideoPositions?:ReadonlyMap<string,number>;
 }) {
   const t=copy(locale),lang=contentLang(node.language);
   const heroImage=media.find(file=>file.kind==='image'&&file.state==='ready');
@@ -41,7 +48,8 @@ export function ContentPresentation({node,media,apiBase='/api/media',locale='ru'
       </section>;
     })}
     {media.filter(file=>file.kind==='video').map(file=><section className="info-box" key={file.id}>
-      <h2>{t('Видео','Video')}</h2>{file.state==='ready'?<VideoPlayer mediaId={file.id} apiBase={apiBase}/>:
+      <h2>{t('Видео','Video')}</h2>{file.state==='ready'?<VideoPlayer mediaId={file.id} apiBase={apiBase}
+        lessonId={lessonVideoPositions?node.id:undefined} initialPosition={lessonVideoPositions?.get(file.id)}/>:
         <p>{file.state==='failed'?t('Видео недоступно.','This video is unavailable.'):t('Видео обрабатывается. Попробуйте позже.','The video is processing. Try again later.')}</p>}
     </section>)}
     {materialDownloadsEnabled ? media.filter(file=>file.kind==='document'&&file.state==='ready').map(file=>

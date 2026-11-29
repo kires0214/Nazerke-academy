@@ -60,7 +60,10 @@ export function AcademyShell({user,children,locale='ru'}:{user:Principal;childre
 }
 export function StudioShell({user,children,locale='ru'}:{user:Principal;children:ReactNode;locale?:SiteLocale}) {
   const t=copy(locale);
-  const tabs=[['/admin','Контент',hasGrant(user,'content.read')],['/admin/users','Доступ',hasGrant(user,'students.read')],['/admin/media','Медиафайлы',hasGrant(user,'media.upload')||hasGrant(user,'media.delete')],['/admin/support','Поддержка',hasGrant(user,'support.read')],['/admin/audit','Аудит',hasGrant(user,'audit.read')]] as const;
+  const tabs=[['/admin','Контент',hasGrant(user,'content.read')],['/admin/users','Доступ',hasGrant(user,'students.read')],
+    ['/admin/media','Медиафайлы',hasGrant(user,'media.upload')||hasGrant(user,'media.delete')],
+    ['/admin/events/registrations','Записи на встречи',hasGrant(user,'events.manage')],
+    ['/admin/support','Поддержка',hasGrant(user,'support.read')],['/admin/audit','Аудит',hasGrant(user,'audit.read')]] as const;
   return <ReaderLanguageProvider locale={locale}><SiteHeader name="Studio" home="/admin" locale={locale}>
     <Link className="header-control" href="/">{t('На сайт','Public site')}</Link>
     <Link className="header-control header-primary" href="/academy">{t('В Академию','Go to Academy')}</Link>

@@ -2,6 +2,21 @@ import type { Db } from './db';
 import { check } from './errors';
 import { deleteOwnedMuxMedia,type Fetcher } from './mux';
 import { audit,requireGrant,type Principal } from './security';
+import { listQuery } from './list-page';
+import { canManageMedia } from './activity';
+
+export type MediaRow={id:string;kind:string;state:string;provider:string;created_at:Date;file_name:string|null};
+export async function studioMedia(db:Db,actor:Principal,query:Record<string,string|string[]|undefined>,picker=false){
+  if(picker)requireGrant(actor,'content.read');
+  else check(canManageMedia(actor),403,'PERMISSION_DENIED');
+  const {q,limit,offset}=listQuery(query);
+  const kind=['video','image','document'].find(value=>value===query.kind)??'';
+  const state=['pending','uploading','processing','ready','failed'].find(value=>value===query.state)??'';
+  return (await db.query<MediaRow>(`SELECT id,kind,state,provider,created_at,file_name FROM media
+    WHERE strpos(lower(concat_ws(' ',file_name,id::text,kind)),lower($1))>0
+    AND ($2='' OR kind=$2) AND ($3='' OR state=$3) AND (NOT $4::boolean OR kind<>'video')
+    ORDER BY created_at DESC,id DESC LIMIT $5 OFFSET $6`,[q,kind,state,picker&&query.public==='true',limit,offset])).rows;
+}
 
 export function mediaFileName(input:string|null|undefined) {
   return input?.split(/[\\/]/).at(-1)?.replace(/[\u0000-\u001f\u007f]/g,'').trim().slice(0,180)||null;

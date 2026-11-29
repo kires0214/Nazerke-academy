@@ -7,6 +7,7 @@ import { isStudioRole, principal } from './security';
 import { academyCatalog } from './content';
 import { AppError } from './errors';
 import type { BuiltinArticleKey } from './catalog';
+import type { RegistrationStatus } from './events';
 
 export const pageTokens=cache(async()=>{const jar=await cookies(),names=cookieNames();return {session:jar.get(names.session)?.value,device:jar.get(names.device)?.value};});
 const readPageUser=cache(async()=>{
@@ -35,7 +36,11 @@ export const academyData=cache(async()=>{
     const favorites=(await db.query<{content_id:string}>('SELECT content_id FROM favorites WHERE user_id=$1',[user.id])).rows.map(x=>x.content_id);
     const articleFavorites=(await db.query<{article_key:BuiltinArticleKey}>('SELECT article_key FROM builtin_article_favorites WHERE user_id=$1',[user.id])).rows.map(x=>x.article_key);
     const links=(await db.query<{source_id:string;target_id:string}>('SELECT source_id,target_id FROM content_links')).rows.filter(x=>nodes.some(n=>n.id===x.source_id)&&nodes.some(n=>n.id===x.target_id));
-    return {user,nodes,catalog,progress,favorites,articleFavorites,links};
+    const registrations=(await db.query<{event_id:string;status:RegistrationStatus}>(
+      'SELECT event_id,status FROM event_registrations WHERE user_id=$1 AND event_id=ANY($2::uuid[])',
+      [user.id,nodes.filter(node=>node.kind==='event').map(node=>node.id)]
+    )).rows;
+    return {user,nodes,catalog,progress,favorites,articleFavorites,links,registrations};
   });} catch(error) {
     if(error instanceof AppError&&error.status===401) redirect('/login');
     if(error instanceof AppError&&error.status===403) redirect('/access');

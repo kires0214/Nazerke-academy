@@ -7,6 +7,7 @@ import { CatalogTabs } from '@/components/catalog-tabs';
 import { StarterProgram } from '@/components/starter-program';
 import { CityInterestForm,SupportForm } from '@/components/actions';
 import { EventCalendar } from '@/components/event-calendar';
+import { registrationLabel } from '@/components/content-presentation';
 import { SectionSearch } from '@/components/section-search';
 import { academyPostSections,catalogGroups,sectionHref,trackLabels } from '@/lib/catalog';
 import { catalogUrl,readCatalogSearch,searchCatalog,trackCatalog,type SectionQuery } from '@/lib/catalog-search';
@@ -22,7 +23,7 @@ import { supportHistory } from '@/lib/support';
 import { starterProgram } from '@/lib/starter-program';
 
 export default async function Page({params,searchParams}:{params:Promise<{section:string}>;searchParams:Promise<SectionQuery>}) {
-  const [{section},search,{user,nodes,catalog,progress,favorites,articleFavorites,links},locale]=await Promise.all([params,searchParams,academyData(),siteLocale()]);
+  const [{section},search,{user,nodes,catalog,progress,favorites,articleFavorites,links,registrations},locale]=await Promise.all([params,searchParams,academyData(),siteLocale()]);
   const t=copy(locale);
   const noResults=t('По этому запросу ничего не найдено.','No results for this search.');
   if(section==='learn') return <><PageHead title={t('Разделы','Sections')}/><AcademySections locale={locale} catalog={catalog}/></>;
@@ -68,6 +69,11 @@ export default async function Page({params,searchParams}:{params:Promise<{sectio
   }
   if(section==='profile') return <><PageHead title={academyName(user)}/>
     <StarterProgram locale={locale} program={starterProgram(nodes,progress)}/>
+    {registrations.length?<section className="info-box"><h2>{t('Мои записи на мастер-классы','My masterclass bookings')}</h2>
+      <ul>{registrations.map(entry=>{
+        const event=nodes.find(node=>node.id===entry.event_id)!;
+        return <li key={event.id}><Link href={contentHref(event)}>{event.title}</Link> · {registrationLabel(entry.status,locale)}</li>;
+      })}</ul></section>:null}
     <div className="info-box"><h2>{t('Мой прогресс','My progress')}</h2><p>{t('Завершено уроков','Lessons completed')}: {progress.filter(p=>p.completed_at).length}</p>
       {progress.map(p=>{const node=nodes.find(n=>n.id===p.lesson_id);return node?<p key={p.lesson_id}><Link href={contentHref(node)}>{node.title} {p.completed_at?'✓':`· ${p.position_seconds} ${t('сек','sec')}`}</Link></p>:null;})}</div>
     <h2>{t('Избранное','Favorites')}</h2>

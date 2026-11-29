@@ -11,12 +11,16 @@ import { withDb } from '@/lib/db';
 import { pageTokens,studioData } from '@/lib/pages';
 import { hasGrant,isStudioRole,principal } from '@/lib/security';
 import { canDeleteContent,canEditContent,kinds,listContent } from '@/lib/content';
-import { supportHistory } from '@/lib/support';
+import { supportQueue,supportThread } from '@/lib/support';
+import { listQuery,listPageSize } from '@/lib/list-page';
+import { ListPagination } from '@/components/list-pagination';
+import { z } from 'zod';
 import { check } from '@/lib/errors';
 import { academyPostSections,catalogGroups,contentTracks,groupFor,inviteModeLabels,learningTracks,orderSourceLabels,sectionFor,trackLabels } from '@/lib/catalog';
 import { pendingRegistrationRequests,registrationInvites } from '@/lib/telegram-access';
 import { auditPage,canManageMedia,readAuditFilter } from '@/lib/activity';
 import { studioAccounts } from '@/lib/accounts';
+import { studioMedia } from '@/lib/media';
 import { StudioList } from '@/components/studio-list';
 import { AuditPanel } from '@/components/audit-panel';
 const contentSections=[
@@ -39,7 +43,8 @@ export default async function Page({params,searchParams}:{params:Promise<{path?:
     const user=await principal(db,tokens);check(isStudioRole(user.role),403,'STAFF_REQUIRED');
     const contentSection=path.length<=1?contentSections.find(section=>section.slug===(path[0]??'')):undefined;
     if(contentSection) {
-      if(!hasGrant(user,'content.read')) return <><h1>JUICY Studio</h1><p>Откройте доступный раздел в меню.</p></>;
+      if(!hasGrant(user,'content.read')) return <><h1>JUICY Studio</h1><p>Откройте доступный раздел в меню.</p>
+        {hasGrant(user,'events.manage')?<Link href="/admin/events/registrations" className="btn btn-outline">Записи и заявки на город</Link>:null}</>;
       const nodes=await listContent(db,user,true);
       const query=await searchParams;
       const term=typeof query.q==='string'?query.q.trim().slice(0,120):'';
@@ -71,6 +76,7 @@ export default async function Page({params,searchParams}:{params:Promise<{path?:
         <nav className="studio-content-nav" aria-label="Виды материалов">
           {contentSections.map(section=><Link key={section.slug} href={section.slug?'/admin/'+section.slug:'/admin'} aria-current={section===contentSection?'page':undefined}>{section.label}</Link>)}
         </nav>
+        {contentSection.slug==='events'&&hasGrant(user,'events.manage')?<Link href="/admin/events/registrations" className="btn btn-outline">Записи и заявки на город</Link>:null}
         <form className="filters studio-filters" method="GET" action={sectionUrl} key={sectionUrl+term+status+language+track+placement+group}>
           <label>Название или адрес<input name="q" type="search" defaultValue={term} maxLength={120}/></label>
           <label>Статус<select name="status" defaultValue={status}><option value="">Все статусы</option>
@@ -127,7 +133,7 @@ export default async function Page({params,searchParams}:{params:Promise<{path?:
       const links=node?(await db.query<{target_id:string}>('SELECT target_id FROM content_links WHERE source_id=$1 ORDER BY sort_order',[node.id])).rows.map(l=>l.target_id):[];
       const mediaIds=node?(await db.query<{media_id:string}>('SELECT media_id FROM content_media WHERE content_id=$1',[node.id])).rows.map(l=>l.media_id):[];
       const media=(await db.query<{id:string;kind:string;state:string;created_at:Date;file_name:string|null}>(`SELECT id,kind,state,created_at,file_name
-        FROM media WHERE id IN (SELECT id FROM media ORDER BY created_at DESC LIMIT 200) OR id=ANY($1::uuid[])
+        FROM media WHERE id IN (SELECT id FROM media ORDER BY created_at DESC,id DESC LIMIT 40) OR id=ANY($1::uuid[])
         ORDER BY created_at DESC`,[mediaIds])).rows.map(file=>({...file,name:file.file_name??undefined,created_at:file.created_at.toISOString()}));
       const choices=nodes.map(({id,title,slug,kind,status,parent_id,audience,data})=>({id,title,slug,kind,status,parent_id,audience,
         data:{catalogSection:data.catalogSection,catalogGroup:data.catalogGroup,equipmentBrand:data.equipmentBrand,tracks:data.tracks}}));
@@ -143,7 +149,7 @@ export default async function Page({params,searchParams}:{params:Promise<{path?:
     if(path[0]==='users') {
       if(!hasGrant(user,'students.read'))notFound();
       const requests=await pendingRegistrationRequests(db,user);
-      const view=(await searchParams).view;
+      const query=await searchParams,view=query.view,filter=listQuery(query);
       const archive=view==='archive';
       const canApprove=hasGrant(user,'students.approve'),canEditTracks=hasGrant(user,'students.tracks');
       const showInvites=view==='invites';
@@ -152,9 +158,10 @@ export default async function Page({params,searchParams}:{params:Promise<{path?:
       const showAccounts=!showInvites&&!showRequests;
       const canEditSchool=hasGrant(user,'ambassadors.assign'),tech=user.role==='techadmin';
       const canBlock=hasGrant(user,'students.block');
-      const users=showAccounts?await studioAccounts(db,user,archive):[];
+      const users=showAccounts?await studioAccounts(db,user,archive,query):[];
       const invites=showInvites?await registrationInvites(db,user):[];
-      const allGrants=tech&&showAccounts&&!archive?(await db.query<{user_id:string;permission:string}>('SELECT user_id,permission FROM admin_grants')).rows:[];
+      const allGrants=tech&&showAccounts&&!archive?(await db.query<{user_id:string;permission:string}>(
+        'SELECT user_id,permission FROM admin_grants WHERE user_id=ANY($1::uuid[])',[users.map(account=>account.id)])).rows:[];
       const inviteStatuses={active:'Действует',used:'Использовано',revoked:'Отозвано',expired:'Срок истёк'};
       const inviteDate=(date:string)=>new Date(date).toLocaleString('ru-RU',{timeZone:'Asia/Qyzylorda'});
       return <><h1>Доступ в академию</h1>
@@ -196,7 +203,9 @@ export default async function Page({params,searchParams}:{params:Promise<{path?:
               </div>
             </details>:null}
           </section>,
-        }))}/>:<StudioList key={archive?'archive':'accounts'} searchLabel="Имя пользователя" empty={archive?'Архив пуст.':'Аккаунтов пока нет.'} filters={[
+        }))}/>:<StudioList key={archive?'archive':'accounts'} searchLabel="Имя пользователя" empty="Аккаунты по этому запросу не найдены."
+          paging={{path:'/admin/users',page:filter.page,query:{view:archive?'archive':'accounts',q:filter.q,
+            ...Object.fromEntries(['status','role','track','session'].map(key=>[key,typeof query[key]==='string'?query[key]:'' ]))}}} filters={[
           ...(!archive?[{key:'status',label:'Статус',options:Object.entries(accountStatuses).filter(([status])=>status!=='archived')}]:[]),
           {key:'role',label:'Роль',options:tech?Object.entries(accountRoles):[['student','Ученик']]},
           {key:'track',label:'Учебный допуск',options:[...Object.entries(trackLabels),['none','Без допусков']]},
@@ -241,12 +250,13 @@ export default async function Page({params,searchParams}:{params:Promise<{path?:
     }
     if(path[0]==='media') {
       if(!canManageMedia(user))notFound();
-      const media=(await db.query<{id:string;kind:string;state:string;provider:string;created_at:Date;file_name:string|null}>(`
-        SELECT id,kind,state,provider,created_at,file_name FROM media ORDER BY created_at DESC LIMIT 200`)).rows;
+      const query=await searchParams,filter=listQuery(query);
+      const media=await studioMedia(db,user,query);
       const canUpload=hasGrant(user,'media.upload'),canDelete=hasGrant(user,'media.delete');
       return <><h1>Медиафайлы</h1>
         {canUpload?<details className="studio-disclosure studio-upload-panel" open={!media.length}><summary>Загрузить видео или файл</summary><div><MediaUpload/></div></details>:null}
-        <StudioList searchLabel="Имя файла или ID" empty="Медиафайлов пока нет." filters={[
+        <StudioList searchLabel="Имя файла или ID" empty="Файлы по этому запросу не найдены."
+          paging={{path:'/admin/media',page:filter.page,query:{q:filter.q,kind:typeof query.kind==='string'?query.kind:'',state:typeof query.state==='string'?query.state:''}}} filters={[
           {key:'kind',label:'Тип файла',options:Object.entries(mediaKindLabels)},
           {key:'state',label:'Готовность',options:Object.entries(mediaStatusLabels)},
         ]} rows={media.map(file=>({
@@ -263,26 +273,38 @@ export default async function Page({params,searchParams}:{params:Promise<{path?:
     }
     if(path[0]==='support') {
       if(!hasGrant(user,'support.read'))notFound();
-      const messages=await supportHistory(db,user,true),threads=[...new Set(messages.map(message=>String(message.thread_id)))];
+      const query=await searchParams,filter=listQuery(query),supportPath='/admin/support';
       const canReply=hasGrant(user,'support.respond');
+      if(query.thread){
+        const id=z.uuid().safeParse(query.thread);
+        const thread=id.success?await supportThread(db,user,id.data,filter):null;
+        if(!thread)notFound();
+        return <>
+          <div className="section-heading studio-heading"><h1>Обращение · {thread.display_name}</h1>
+            <Link className="btn btn-outline" href={supportPath}>Все обращения</Link></div>
+          <div className="support-history">{thread.messages.slice(0,listPageSize).reverse().map(message=><div className="support-message" key={message.id}>
+            <strong>{message.sender==='human'?'Сотрудник JUICY':'Ученик'}</strong><p>{message.body}</p></div>)}</div>
+          <ListPagination path={supportPath} page={filter.page} count={thread.messages.length} filters={{thread:thread.id}}/>
+          {canReply?<SupportForm threadId={thread.id}/>:null}
+        </>;
+      }
+      const reply=query.reply==='student'||query.reply==='human'?query.reply:'';
+      const threads=await supportQueue(db,user,filter,reply);
       return <><div className="section-heading studio-heading"><h1>Поддержка</h1>
         {canReply?<ActionButton url="/api/studio/outbox/retry" label="Повторить неудачные уведомления" variant="outline"/>:null}
       </div>
-      <StudioList searchLabel="Номер или текст обращения" empty="Обращений пока нет." filters={[
-        {key:'reply',label:'Ответ',options:[['waiting','Ждёт ответа'],['answered','Отвечено']]},
-      ]} rows={threads.map(id=>{
-        const thread=messages.filter(message=>message.thread_id===id),latest=thread[0];
-        const answered=latest.sender==='human';
-        return {id,terms:[id,...thread.map(message=>String(message.body))].join(' '),values:{reply:[answered?'answered':'waiting']},
-          content:<details className="studio-record studio-thread"><summary><strong>Обращение {id.slice(0,8)}</strong>
-              <span className="studio-status">{answered?'Отвечено':'Ждёт ответа'}</span>
-              <span className="studio-thread-preview">{String(latest.body).slice(0,120)}</span>
-            </summary>
-            <div>{thread.slice().reverse().map(message=><div className="support-message" key={String(message.id)}>
-              <strong>{message.sender==='human'?'Сотрудник JUICY':'Ученик'}</strong><p>{String(message.body)}</p>
-            </div>)}{canReply?<SupportForm threadId={id}/>:null}</div>
-          </details>};
-      })}/>
+      <form className="filters studio-filters" action={supportPath}>
+        <label>Имя, номер или текст обращения<input name="q" type="search" maxLength={120} defaultValue={filter.q}/></label>
+        <label>Ответ<select name="reply" defaultValue={reply}><option value="">Все</option>
+          <option value="student">Ждёт ответа</option><option value="human">Отвечено</option></select></label>
+        <button className="btn btn-dark">Найти</button>
+      </form>
+      {threads.length?<div className="course-steps">{threads.slice(0,listPageSize).map(thread=>
+        <Link className="step" key={thread.id} href={supportPath+'?thread='+thread.id}>
+          <div className="step-body"><strong>{thread.display_name}</strong><small>{thread.body.slice(0,120)}</small></div>
+          <span className="studio-status">{thread.sender==='human'?'Отвечено':'Ждёт ответа'}</span>
+        </Link>)}</div>:<p className="empty">Обращений по этому запросу нет.</p>}
+      <ListPagination path={supportPath} page={filter.page} count={threads.length} filters={{q:filter.q,reply}}/>
       </>;
     }
     if(path[0]==='audit') {

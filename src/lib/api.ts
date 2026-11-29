@@ -4,24 +4,44 @@ import { withDb, type Db } from './db';
 import { builtinArticleKeys } from './catalog';
 import { AppError, check } from './errors';
 import { apiResponse, baseUrl, cookieNames, cookiesForLogin, errorResponse, jsonBody, limitedBytes, requestTokens, sameOrigin } from './http';
-import { audit, canLearn, downloadSignature, verifyDownload, equal, hash, isStudioRole, principal, rateLimit, requireGrant, resetDevice, type Principal } from './security';
+import { audit, canLearn, downloadSignature, verifyDownload, equal, hash, hasGrant, isStudioRole, principal, rateLimit, requireGrant, resetDevice, type Principal } from './security';
 import { deleteContent, filterContent, getContent, listContent, saveContent, setProgress } from './content';
 import { studioAccounts, updateAccount } from './accounts';
-import { auditPage, canManageMedia, pageViewInput, readAuditFilter, recordPageView } from './activity';
-import { deleteMedia,mediaFileName,mediaFileNameHeader } from './media';
+import { auditPage, pageViewInput, readAuditFilter, recordPageView } from './activity';
+import { deleteMedia,mediaFileName,mediaFileNameHeader,studioMedia } from './media';
 import { materialDownloadsEnabled } from './features';
-import { deliverClaimed, dispatchOutbox, processTelegramUpdate, supportHistory, supportMessage } from './support';
+import { listPageSize } from './list-page';
+import { deliverClaimed, dispatchOutbox, processTelegramUpdate, retryFailedNotifications, supportHistory, supportMessage } from './support';
 import { verifyMuxWebhook } from './mux';
 import { authorizedMuxPlayback, receiveMuxEvent, refreshVideo, startVideo } from './mux-video';
+import { changeRegistration,handleCityInterest } from './events';
+import { publicAttachmentFile } from './public-media';
 import { configuredTelegramBot, createRegistrationInvite, decideRegistration, loginCode, redeemTelegramCode, registrationInviteInput, requestDecision, revokeRegistrationInvite } from './telegram-access';
 
 type Runner = <T>(work:(db:Db)=>Promise<T>)=>Promise<T>;
 const uuid=(value:string)=>z.uuid().parse(value);
 
+async function apiAction<T>(db:Db,work:()=>Promise<T>){
+  await db.query('SAVEPOINT api_action');
+  try {
+    return await work();
+  } catch(error) {
+    await db.query('ROLLBACK TO SAVEPOINT api_action');
+    return errorResponse(error);
+  }
+}
+
 export async function handleApi(req:NextRequest,path:string[],run:Runner=withDb) {
   const key=path.join('/'), method=req.method, url=req.nextUrl;
   try {
     if(key==='health') return apiResponse({service:'JUICY',environment:process.env.APP_ENV??'unconfigured',databaseConfigured:!!process.env.DATABASE_URL});
+    if(key==='internal/outbox'){
+      check(method==='GET',405,'METHOD_NOT_ALLOWED');
+      const secret=process.env.CRON_SECRET;
+      check(secret&&secret.length>=32&&equal(req.headers.get('authorization')??'','Bearer '+secret),401,'CRON_UNAUTHORIZED');
+      await dispatchNotifications(run);
+      return apiResponse({ok:true});
+    }
     if(key==='mux/webhook') {
       check(method==='POST',405,'METHOD_NOT_ALLOWED');
       check(req.headers.get('content-type')?.split(';')[0]==='application/json',415,'JSON_REQUIRED');
@@ -49,16 +69,28 @@ export async function handleApi(req:NextRequest,path:string[],run:Runner=withDb)
       const response=apiResponse({ok:true, destination:isStudioRole(result.role)?'/admin':'/academy'});
       cookiesForLogin(response,result.sessionToken,result.deviceToken); return response;
     }
-    if(key!=='content')check(requestTokens(req).session&&requestTokens(req).device,401,'LOGIN_REQUIRED');
-    if(method!=='GET') sameOrigin(req);
     if(key==='auth/logout' && method==='POST') {
-      await run(async db=>{const p=await principal(db,requestTokens(req),true);
-        // Session has a share lock; this transaction owns its own lock upgrade.
-        await db.query('UPDATE sessions SET revoked_at=now() WHERE token_hash=$1',[hash(requestTokens(req).session!)]);
-        await audit(db,p.id,'session.logout',p.id);
+      sameOrigin(req);
+      const {session,device}=requestTokens(req);
+      if(session&&device)await run(async db=>{
+        const {rows:[revoked]}=await db.query<{user_id:string}>(`UPDATE sessions s SET revoked_at=now()
+          FROM devices d WHERE s.token_hash=$1 AND s.device_id=d.id AND d.binding_hash=$2 AND s.revoked_at IS NULL
+          RETURNING s.user_id`,[hash(session),hash(device)]);
+        if(revoked)await audit(db,revoked.user_id,'session.logout',revoked.user_id);
       });
       const response=apiResponse({ok:true});response.cookies.set(cookieNames().session,'',{path:'/',httpOnly:true,secure:process.env.NODE_ENV==='production',sameSite:'lax',maxAge:0});return response;
     }
+    if(path[0]==='public-media'&&path.length===3&&method==='GET'){
+      const file=await run(db=>publicAttachmentFile(db,uuid(path[1]),uuid(path[2])));
+      check(file,404,'MEDIA_NOT_FOUND');
+      return new NextResponse(new Uint8Array(file.bytes),{headers:{
+        'Content-Type':file.mime,'Cache-Control':'no-store','X-Content-Type-Options':'nosniff',
+        'Content-Disposition':file.kind==='document'?('attachment; filename="'+file.id+'.pdf"'):'inline',
+        'Content-Security-Policy':"default-src 'none'; sandbox",
+      }});
+    }
+    if(key!=='content')check(requestTokens(req).session&&requestTokens(req).device,401,'LOGIN_REQUIRED');
+    if(method!=='GET') sameOrigin(req);
     if(key==='session' && method==='GET') return apiResponse(await run(db=>principal(db,requestTokens(req),true)));
     if(key==='content' && method==='GET') {
       return apiResponse(await run(async db=>{
@@ -73,12 +105,16 @@ export async function handleApi(req:NextRequest,path:string[],run:Runner=withDb)
     }
     const result=await run(async db=>{
       const p=await principal(db,requestTokens(req));
-      if(key==='activity'&&method==='POST') {
+      const activity=key==='activity'&&method==='POST';
+      await rateLimit(db,(activity?'activity:':'api:')+p.id,activity?90:120);
+      if(method==='POST'&&['studio/media/upload','studio/media/mux'].includes(key)&&hasGrant(p,'media.upload')){
+        await rateLimit(db,(key.endsWith('/mux')?'video-upload:':'upload:')+p.id,10,key.endsWith('/mux')?3600:60);
+      }
+      return apiAction(db,async()=>{
+      if(activity) {
         const {path}=pageViewInput.parse(await jsonBody(req));
-        await rateLimit(db,'activity:'+p.id,90);
         await recordPageView(db,p,path);return {ok:true};
       }
-      await rateLimit(db,'api:'+p.id,120);
       if(key==='profile' && method==='GET') {
         const visible=await listContent(db,p), ids=visible.map(n=>n.id);
         return {user:p,progress:(await db.query('SELECT * FROM lesson_progress WHERE user_id=$1 AND lesson_id=ANY($2::uuid[])',[p.id,ids])).rows,
@@ -86,8 +122,9 @@ export async function handleApi(req:NextRequest,path:string[],run:Runner=withDb)
           registrations:(await db.query('SELECT event_id,status FROM event_registrations WHERE user_id=$1 AND event_id=ANY($2::uuid[])',[p.id,ids])).rows};
       }
       if(key==='progress' && method==='POST') {
-        const data=z.object({lessonId:z.uuid(),position:z.number().int().min(0).max(86400),completed:z.boolean()}).strict().parse(await jsonBody(req));
-        await setProgress(db,p,data.lessonId,data.position,data.completed);
+        const data=z.object({lessonId:z.uuid(),mediaId:z.uuid().optional(),position:z.number().int().min(0).max(86400),completed:z.boolean()}).strict().parse(await jsonBody(req));
+        check(!data.mediaId||!data.completed,400,'VIDEO_PROGRESS_CANNOT_COMPLETE');
+        await setProgress(db,p,data.lessonId,data.position,data.completed,data.mediaId);
         if(data.completed)await audit(db,p.id,'lesson.complete',data.lessonId);
         return {ok:true};
       }
@@ -123,7 +160,7 @@ export async function handleApi(req:NextRequest,path:string[],run:Runner=withDb)
         await deleteContent(db,p,uuid(path[2]));return {ok:true};
       }
       if(key==='studio/accounts' && method==='GET') {
-        return studioAccounts(db,p,url.searchParams.get('view')==='archive');
+        return studioAccounts(db,p,url.searchParams.get('view')==='archive',Object.fromEntries(url.searchParams));
       }
       if(path[0]==='studio'&&path[1]==='accounts'&&path.length===3&&method==='POST') {await updateAccount(db,p,uuid(path[2]),await jsonBody(req));return {ok:true};}
       if(key==='studio/invitations'&&method==='POST') {
@@ -144,19 +181,23 @@ export async function handleApi(req:NextRequest,path:string[],run:Runner=withDb)
       }
       if(key==='studio/outbox'&&method==='GET') {requireGrant(p,'support.read');return (await db.query('SELECT id,state,attempts,created_at FROM notification_outbox ORDER BY created_at DESC LIMIT 100')).rows;}
       if(key==='studio/outbox/retry'&&method==='POST') {
-        requireGrant(p,'support.respond'); await db.query("UPDATE notification_outbox SET state='pending',attempts=0,next_attempt_at=now() WHERE state='failed'");
+        requireGrant(p,'support.respond'); await retryFailedNotifications(db);
         await audit(db,p.id,'notifications.retry','outbox');return {ok:true};
       }
       if(key==='studio/media'&&method==='GET') {
-        check(canManageMedia(p),403,'PERMISSION_DENIED');
-        return (await db.query('SELECT id,kind,state,created_at,file_name FROM media ORDER BY created_at DESC LIMIT 200')).rows;
+        return studioMedia(db,p,Object.fromEntries(url.searchParams));
+      }
+      if(key==='studio/media/options'&&method==='GET'){
+        const files=await studioMedia(db,p,Object.fromEntries(url.searchParams),true);
+        return {files:files.slice(0,listPageSize).map(file=>({id:file.id,kind:file.kind,state:file.state,name:file.file_name,created_at:file.created_at})),
+          more:files.length>listPageSize};
       }
       if(path[0]==='studio'&&path[1]==='media'&&path.length===3&&method==='DELETE') {
         await deleteMedia(db,p,uuid(path[2]));return {ok:true};
       }
       if(key==='studio/media/upload'&&method==='POST') return uploadFile(db,p,req);
       if(key==='studio/media/mux'&&method==='POST') {
-        requireGrant(p,'media.upload');await rateLimit(db,'video-upload:'+p.id,10,3600);
+        requireGrant(p,'media.upload');
         const input=req.body?z.object({fileName:z.string().max(255).optional()}).strict().parse(await jsonBody(req)):{};
         return startVideo(db,p,baseUrl(),undefined,mediaFileName(input.fileName));
       }
@@ -181,17 +222,19 @@ export async function handleApi(req:NextRequest,path:string[],run:Runner=withDb)
         return serveMedia(db,req,p,id,path[2],'/api/media');
       }
       if(path[0]==='events'&&path[2]==='register'&&path.length===3&&method==='POST') {
-        // Acquire the exclusive event lock before catalog share locks, avoiding lock-upgrade races.
-        await db.query('SELECT id FROM content WHERE id=$1 FOR UPDATE',[uuid(path[1])]);
-        const event=await getContent(db,uuid(path[1]),p);check(event.kind==='event',400,'EVENT_REQUIRED');
         const data=z.object({cancel:z.boolean().default(false)}).strict().parse(await jsonBody(req));
-        check(event.data.startsAt&&new Date(event.data.startsAt)>new Date(),409,'EVENT_CLOSED');
-        const registrations=(await db.query<{user_id:string;status:string}>('SELECT user_id,status FROM event_registrations WHERE event_id=$1',[event.id])).rows;
-        const existing=registrations.find(r=>r.user_id===p.id);
-        const status=data.cancel?'cancelled':existing?.status==='registered'?'registered':registrations.filter(r=>r.status==='registered').length<Number(event.data.capacity)?'registered':'waitlist';
-        await db.query('INSERT INTO event_registrations(user_id,event_id,status) VALUES($1,$2,$3) ON CONFLICT(user_id,event_id) DO UPDATE SET status=$3',[p.id,event.id,status]);
-        if(existing?.status!==status)await audit(db,p.id,'event.'+status,event.id);
-        return {status};
+        return changeRegistration(db,p,uuid(path[1]),data.cancel);
+      }
+      if(path[0]==='studio'&&path[1]==='events'&&path.length===3&&method==='POST'){
+        requireGrant(p,'events.manage');
+        const {participant}=z.object({participant:z.uuid()}).strict().parse(await jsonBody(req));
+        return changeRegistration(db,p,uuid(path[2]),true,participant);
+      }
+      if(path[0]==='studio'&&path[1]==='city-interests'&&path.length===3&&method==='POST'){
+        requireGrant(p,'events.manage');
+        const {handled}=z.object({handled:z.boolean()}).strict().parse(await jsonBody(req));
+        await handleCityInterest(db,p,uuid(path[2]),handled);
+        return {ok:true};
       }
       if(key==='city-interests'&&method==='POST') {
         const data=z.object({city:z.string().trim().min(1).max(120),topic:z.string().trim().min(1).max(200)}).strict().parse(await jsonBody(req));
@@ -200,6 +243,7 @@ export async function handleApi(req:NextRequest,path:string[],run:Runner=withDb)
         await audit(db,p.id,'event.city_interest',interest.id);return {ok:true};
       }
       throw new AppError(404,'ROUTE_NOT_FOUND');
+      });
     });
     return result instanceof NextResponse?result:apiResponse(result);
   } catch(error) {return errorResponse(error);}
@@ -243,7 +287,7 @@ async function serveMedia(db:Db,req:NextRequest,user:Principal,id:string,action:
 }
 
 async function uploadFile(db:Db,p:Principal,req:NextRequest) {
-  requireGrant(p,'media.upload');await rateLimit(db,'upload:'+p.id,10);
+  requireGrant(p,'media.upload');
   const mime=req.headers.get('content-type')??'';
   check(['application/pdf','image/jpeg','image/png','image/webp'].includes(mime),415,'MEDIA_TYPE_DENIED');
   const bytes=await limitedBytes(req,4000000);
@@ -251,9 +295,11 @@ async function uploadFile(db:Db,p:Principal,req:NextRequest) {
   if(mime==='application/pdf') check(bytes.subarray(0,5).toString()==='%PDF-',400,'INVALID_PDF');
   else {
     const sharp=(await import('sharp')).default;
-    const info=await sharp(bytes,{limitInputPixels:25000000}).metadata();
+    const image=sharp(bytes,{limitInputPixels:25000000,failOn:'warning'});
+    const info=await image.metadata().catch(()=>null);
     const expected:Record<string,string>={'image/jpeg':'jpeg','image/png':'png','image/webp':'webp'};
-    check(info.width&&info.height&&info.width<=10000&&info.height<=10000&&info.format===expected[mime],400,'INVALID_IMAGE');
+    check(info?.width&&info.height&&info.width<=10000&&info.height<=10000&&info.format===expected[mime],400,'INVALID_IMAGE');
+    check(await image.resize(1,1).toBuffer().catch(()=>null),400,'INVALID_IMAGE');
   }
   const media=(await db.query<{id:string}>("INSERT INTO media(kind,provider,mime,bytes,state,created_by,file_name) VALUES($1,'postgres',$2,$3,'ready',$4,$5) RETURNING id",
     [mime==='application/pdf'?'document':'image',mime,bytes,p.id,mediaFileNameHeader(req.headers.get('x-juicy-file-name'))])).rows[0];
@@ -264,16 +310,16 @@ async function uploadFile(db:Db,p:Principal,req:NextRequest) {
 export function scheduleNotifications() {
   if(!process.env.DATABASE_URL||!process.env.TELEGRAM_BOT_TOKEN) return;
   after(async()=>{
-    const deadline=Date.now()+15000;
-    try {
-      // Each batch can take up to 24 seconds at Telegram's request timeout.
-      do {
-        const items=await withDb(db=>dispatchOutbox(db));
-        if(!items.length)break;
-        await withDb(db=>deliverClaimed(db,items));
-        if(items.length<3)break;
-      } while(Date.now()<deadline);
-    }
+    try {await dispatchNotifications(withDb);}
     catch { console.error('JUICY notification dispatch unavailable'); }
   });
+}
+
+async function dispatchNotifications(run:Runner){
+  const deadline=Date.now()+15000;
+  do {
+    const items=await run(dispatchOutbox);
+    for(const item of items)await run(db=>deliverClaimed(db,[item]));
+    if(items.length<3)break;
+  } while(Date.now()<deadline);
 }

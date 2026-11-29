@@ -23,6 +23,7 @@ Store values directly in [Vercel environment settings](https://vercel.com/orch-l
 | `TELEGRAM_LOGIN_BOT_NAME` | Config | That bot's exact username, without `@` |
 | `TELEGRAM_WEBHOOK_SECRET` | Secret | Independently generated 32-byte random value, never copied from Production |
 | `TELEGRAM_SUPPORT_CHAT_ID` | Secret | Approved DEV support chat only |
+| `CRON_SECRET` | Secret | Separate random value of at least 32 characters. Only needed to exercise the scheduled Telegram retry endpoint |
 | `MUX_TOKEN_ID` | Secret | DEV Video API token identifier |
 | `MUX_TOKEN_SECRET` | Secret | Matching DEV Video API token secret |
 | `MUX_WEBHOOK_SIGNING_SECRET` | Secret | Secret of the exact DEV Mux webhook endpoint |
@@ -61,6 +62,12 @@ Run migration 003 before deploying the invitation flow. In DEV, verify the bot r
 Apply migrations 011–013 before deploying the current registration flow. Staff with `students.read` and `students.approve` create and revoke links in **Studio → Доступ → Приглашения**. Both modes expire after three days. A single-use link is exhausted after one submitted request, and a reusable link accepts requests from multiple Telegram accounts. The bot requests the applicant's own Telegram contact, then their last name, then their first name. The public site flow additionally requires the store and an order number made of letters and digits. Both requests go to Studio for review and assignment of access. The Academy profile displays the first name. Existing incomplete requests remain pending until the applicant supplies the order details or submits via an invitation. The old `TELEGRAM_REQUIRE_ORDER_DETAILS` key can be removed from the DEV Preview.
 
 If Telegram hides the contact keyboard, the bot also sends a button in the chat that opens `/telegram/contact` within Telegram. Test it on iOS with the typing keyboard open. Confirming the native prompt sends the same private contact message to the existing webhook.
+
+Apply migration 014 before serving the QA fixes. It is additive and backfills queue order and optional notification classification. Staff can reopen a declined registration by issuing a fresh invitation. Booking cancellation and capacity increases fill available seats in queue order among users who still have access.
+
+Published public articles and offers can display attached photos. The existing material download policy applies to PDF attachments across the public site, Academy and Studio preview.
+
+Telegram retries can also be triggered independently of web traffic through `GET /api/internal/outbox` with `Authorization: Bearer <CRON_SECRET>`. Vercel Cron sends this header on production deployments at the daily schedule in `vercel.json`. For DEV, test the endpoint with synthetic notifications and the DEV secret scoped to the branch. A production release needs a separate Production `CRON_SECRET` for the scheduled trigger to run. Request-driven attempts continue between scheduled runs. [Vercel Cron limits and timing](https://vercel.com/docs/schedules/cron-jobs/usage-and-pricing).
 
 Exercise invites and expiry, browser/device checks, private Mux upload/playback, support roundtrip and backup/restore before a release. Confirm Production's serving deployment and environment metadata are unchanged during DEV setup.
 
