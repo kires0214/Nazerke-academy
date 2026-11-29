@@ -91,6 +91,8 @@ test('the empty starter program stays available in the profile only',()=>{
 });
 test('rich content escapes stored XSS rather than executing HTML',()=>{
   const html=renderToStaticMarkup(createElement(RichText,{text:'<script>alert(1)</script>\n\n## A heading'}));assert.equal(html.includes('<script>'),false);assert.match(html,/&lt;script&gt;/);assert.match(html,/<h2>A heading/);
+  const paragraphs=renderToStaticMarkup(createElement(RichText,{text:'## Heading\r\nParagraph\r\nContinuation\r\n## Next\r\n<b>Text</b>'}));
+  assert.match(paragraphs,/<h2>Heading<\/h2><p>Paragraph\nContinuation<\/p><h2>Next<\/h2><p>&lt;b&gt;Text&lt;\/b&gt;<\/p>/);
 });
 test('private player renders no playback URL/token or iframe before server authorization',()=>{
   const html=renderToStaticMarkup(createElement(VideoPlayer,{mediaId:'00000000-0000-4000-8000-000000000001'}));

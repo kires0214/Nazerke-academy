@@ -22,7 +22,7 @@ const groups=[
   {label:'Контент',items:['content.read','content.edit','content.publish','content.delete','courses.manage','recipes.manage','sections.manage','events.manage','announcements.manage']},
   {label:'Медиа',items:['media.upload','media.delete']},
   {label:'Пользователи и доступ',items:['students.read','students.approve','students.block','devices.reset','students.tracks','ambassadors.assign']},
-  {label:'Поддержка и журнал',items:['support.read','support.respond','audit.read','analytics.read']},
+  {label:'Поддержка и журнал',items:['support.read','support.respond','audit.read']},
 ] satisfies {label:string;items:Permission[]}[];
 
 function GrantGroups({selected,setSelected}:{selected:string[];setSelected:(items:string[])=>void}) {

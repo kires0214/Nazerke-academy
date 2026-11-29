@@ -26,5 +26,13 @@ export function ContentCards({nodes,linkFor=contentHref,locale='ru',empty}:{node
 }
 export function RichText({text}:{text:string}) {
   // Markdown subset rendered as React text. Raw HTML and external embeds never execute.
-  return <div className="rich-text">{text.split(/\n\s*\n/).filter(Boolean).map((block,i)=>block.startsWith('## ')?<h2 key={i}>{block.slice(3)}</h2>:<p key={i}>{block}</p>)}</div>;
+  const blocks=text.split(/\r?\n/).reduce<{heading:boolean;text:string}[]>((result,line,index,lines)=>{
+    const content=line.trim();
+    if(!content)return result;
+    if(content.startsWith('## '))result.push({heading:true,text:content.slice(3)});
+    else if(index&&lines[index-1].trim()&&result.at(-1)?.heading===false)result[result.length-1].text+='\n'+content;
+    else result.push({heading:false,text:content});
+    return result;
+  },[]);
+  return <div className="rich-text">{blocks.map((block,i)=>block.heading?<h2 key={i}>{block.text}</h2>:<p key={i}>{block.text}</p>)}</div>;
 }
