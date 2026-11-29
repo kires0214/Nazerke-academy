@@ -101,10 +101,14 @@ test('private files and video endpoints deny pending users, unentitled staff, hi
     const path=['media',media.id,'file'];
     for(const [tokens,status] of [[undefined,401],[pending.tokens,403],[staff.tokens,403]] as const)assert.equal((await handleApi(request(path.join('/'),'GET',undefined,tokens),path,f.run)).status,status);
     assert.equal((await handleApi(request(path.join('/'),'GET',undefined,student.tokens),path,f.run)).status,403);
-    const ticket=await handleApi(request(`media/${media.id}/download`,'GET',undefined,student.tokens),['media',media.id,'download'],f.run);const {url}=await ticket.json();
-    const response=await handleApi(new NextRequest('https://dev.juicy.invalid'+url,{headers:{Cookie:request('profile','GET',undefined,student.tokens).headers.get('Cookie')!}}),path,f.run);assert.equal(response.status,200);assert.equal(response.headers.get('Content-Type'),'application/pdf');assert.match(response.headers.get('Cache-Control')!,/no-store/);
-    const expired=Math.floor(Date.now()/1000)-1,sig=downloadSignature(media.id,student.tokens.session!,expired);
-    assert.equal((await handleApi(request(path.join('/')+`?expires=${expired}&signature=${sig}`,'GET',undefined,student.tokens),path,f.run)).status,403);
+    // Owner-disabled downloads: neither an ordinary request nor an old signed URL can deliver PDFs.
+    const ticket=await handleApi(request(`media/${media.id}/download`,'GET',undefined,student.tokens),['media',media.id,'download'],f.run);
+    assert.equal(ticket.status,403);assert.equal((await ticket.json()).error,'MATERIAL_DOWNLOAD_DISABLED');
+    const direct=await handleApi(request(path.join('/'),'GET',undefined,student.tokens),path,f.run);
+    assert.equal(direct.status,403);assert.equal((await direct.json()).error,'MATERIAL_DOWNLOAD_DISABLED');
+    const expires=Math.floor(Date.now()/1000)+60,sig=downloadSignature(media.id,student.tokens.session!,expires);
+    const oldSignedUrl=await handleApi(request(path.join('/')+`?expires=${expires}&signature=${sig}`,'GET',undefined,student.tokens),path,f.run);
+    assert.equal(oldSignedUrl.status,403);assert.equal((await oldSignedUrl.json()).error,'MATERIAL_DOWNLOAD_DISABLED');
     await f.engine.query("UPDATE content SET status='hidden' WHERE id=$1",[recipe.id]);assert.equal((await handleApi(request(path.join('/'),'GET',undefined,student.tokens),path,f.run)).status,403);
   }finally{await f.close();}
 });

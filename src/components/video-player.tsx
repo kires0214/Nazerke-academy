@@ -74,7 +74,7 @@ export function VideoPlayer({mediaId,apiBase='/api/media'}:{mediaId:string;apiBa
     };
   },[mediaId,apiBase,locale]);
   return <div className="video-block">
-    <video ref={videoRef} hidden={!opened} controls playsInline preload="none" aria-label={t('Учебное видео JUICY','JUICY lesson video')}/>
+    <video ref={videoRef} hidden={!opened} controls controlsList="nodownload" disablePictureInPicture playsInline preload="none" aria-label={t('Учебное видео JUICY','JUICY lesson video')}/>
     <button type="button" className="btn btn-dark" disabled={pending} onClick={()=>void startRef.current()}>{pending?t('Открываем…','Opening…'):opened?t('Продолжить','Resume'):t('Смотреть видео','Watch video')}</button>
     <p role="status" aria-live="polite">{status}</p>
   </div>;
